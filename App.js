@@ -1,5 +1,8 @@
 import 'react-native-gesture-handler';
 import React from 'react';
+import { useWindowDimensions } from 'react-native';
+import { GestureHandlerRootView } from 'react-native-gesture-handler';
+import { SafeAreaProvider } from 'react-native-safe-area-context';
 import { NavigationContainer } from '@react-navigation/native';
 import { createDrawerNavigator } from '@react-navigation/drawer';
 import { createStackNavigator } from '@react-navigation/stack';
@@ -29,30 +32,32 @@ function MainStack() {
       <Stack.Screen
         name="WordDetail"
         component={WordDetailScreen}
-        options={({ route }) => ({
-          title: route.params?.word
-            ? route.params.word.charAt(0).toUpperCase() + route.params.word.slice(1)
-            : 'Definition',
-        })}
+        options={{ headerShown: false }}
       />
     </Stack.Navigator>
   );
 }
 
 export default function App() {
+  const { height } = useWindowDimensions();
+
   return (
-    <SearchHistoryProvider>
-      <NavigationContainer>
-        <Drawer.Navigator
-          drawerContent={(props) => <DrawerContent {...props} />}
-          screenOptions={{
-            headerShown: false,
-            drawerStyle: { width: '75%' },
-          }}
-        >
-          <Drawer.Screen name="Main" component={MainStack} />
-        </Drawer.Navigator>
-      </NavigationContainer>
-    </SearchHistoryProvider>
+    <GestureHandlerRootView style={{ flex: 1, height }}>
+      <SafeAreaProvider>
+        <SearchHistoryProvider>
+          <NavigationContainer>
+            <Drawer.Navigator
+              drawerContent={(props) => <DrawerContent {...props} />}
+              screenOptions={{
+                headerShown: false,
+                drawerStyle: { width: '75%' },
+              }}
+            >
+              <Drawer.Screen name="Main" component={MainStack} />
+            </Drawer.Navigator>
+          </NavigationContainer>
+        </SearchHistoryProvider>
+      </SafeAreaProvider>
+    </GestureHandlerRootView>
   );
 }

@@ -6,44 +6,116 @@ import {
   TouchableOpacity,
   ActivityIndicator,
   StyleSheet,
-  SafeAreaView,
-  Alert,
+  Platform,
+  useWindowDimensions,
 } from 'react-native';
-import { Audio } from 'expo-av';
+import { Ionicons } from '@expo/vector-icons';
+import { setAudioModeAsync, useAudioPlayer, useAudioPlayerStatus } from 'expo-audio';
 import { fetchWordDefinition } from '../services/api';
 import { useSearchHistory } from '../context/SearchHistoryContext';
 
-const PART_COLORS = {
-  noun: '#EDE9FE',
-  verb: '#DCFCE7',
-  adjective: '#FEF9C3',
-  adverb: '#FFEDD5',
-  pronoun: '#E0F2FE',
-  preposition: '#FCE7F3',
-  conjunction: '#F3F4F6',
-  interjection: '#FEE2E2',
+const POS_CONFIG = {
+  noun:         { bg: '#EDE9FE', color: '#5B21B6', label: 'noun' },
+  verb:         { bg: '#DCFCE7', color: '#15803D', label: 'verb' },
+  adjective:    { bg: '#FEF9C3', color: '#92400E', label: 'adjective' },
+  adverb:       { bg: '#FFEDD5', color: '#9A3412', label: 'adverb' },
+  pronoun:      { bg: '#E0F2FE', color: '#0369A1', label: 'pronoun' },
+  preposition:  { bg: '#FCE7F3', color: '#9D174D', label: 'preposition' },
+  conjunction:  { bg: '#F0FDF4', color: '#166534', label: 'conjunction' },
+  interjection: { bg: '#FEE2E2', color: '#991B1B', label: 'interjection' },
+};
+const DEFAULT_POS = { bg: '#F1F5F9', color: '#475569' };
+
+const WaveformBars = ({ active }) => {
+  const heights = [4, 9, 14, 7, 16, 11, 6, 14, 9, 5, 12, 16, 8];
+  return (
+    <View style={waveStyles.row}>
+      {heights.map((h, i) => (
+        <View
+          key={i}
+          style={[
+            waveStyles.bar,
+            { height: h },
+            active ? waveStyles.barActive : waveStyles.barIdle,
+          ]}
+        />
+      ))}
+    </View>
+  );
+};
+
+const waveStyles = StyleSheet.create({
+  row: { flexDirection: 'row', alignItems: 'center', gap: 3 },
+  bar: { width: 3, borderRadius: 2 },
+  barIdle: { backgroundColor: 'rgba(255,255,255,0.35)' },
+  barActive: { backgroundColor: '#93C5FD' },
+});
+
+const formatAudioTime = (seconds = 0) => {
+  const safeSeconds = Number.isFinite(seconds) ? Math.max(0, Math.floor(seconds)) : 0;
+  const mins = Math.floor(safeSeconds / 60);
+  const secs = safeSeconds % 60;
+  return `${mins}:${secs.toString().padStart(2, '0')}`;
+};
+
+const getAudioAccent = (audioUrl = '', fallbackIndex = 0) => {
+  const normalized = decodeURIComponent(audioUrl).toLowerCase();
+  const accentMap = [
+    { token: 'uk', label: 'UK' },
+    { token: 'gb', label: 'UK' },
+    { token: 'us', label: 'US' },
+    { token: 'au', label: 'AU' },
+    { token: 'ca', label: 'CA' },
+  ];
+  const accent = accentMap.find(({ token }) => (
+    normalized.includes(`-${token}.`) || normalized.includes(`-${token}-`) || normalized.includes(`/${token}/`)
+  ));
+
+  return accent?.label || `Audio ${fallbackIndex + 1}`;
+};
+
+const getAudioOptions = (entry) => {
+  const options = [];
+  const seenLabels = new Set();
+
+  (entry?.phonetics || []).forEach((phonetic, index) => {
+    if (!phonetic.audio) return;
+
+    const label = getAudioAccent(phonetic.audio, index);
+    if (seenLabels.has(label)) return;
+
+    seenLabels.add(label);
+    options.push({
+      url: phonetic.audio,
+      label,
+      phonetic: phonetic.text || '',
+    });
+  });
+
+  return options;
 };
 
 export default function WordDetailScreen({ route, navigation }) {
+  const { height } = useWindowDimensions();
   const { wordData: initialData, word: initialWord } = route.params;
 
   const [wordData, setWordData] = useState(initialData);
   const [loading, setLoading] = useState(false);
   const [audioLoading, setAudioLoading] = useState(false);
-  const [playingUrl, setPlayingUrl] = useState(null);
+  const [currentAudioUrl, setCurrentAudioUrl] = useState(null);
   const [error, setError] = useState('');
-  const soundRef = useRef(null);
+  const scrollRef = useRef(null);
+  const audioPlayer = useAudioPlayer(null);
+  const audioStatus = useAudioPlayerStatus(audioPlayer);
   const { addToHistory } = useSearchHistory();
 
   useEffect(() => {
-    return () => {
-      if (soundRef.current) {
-        soundRef.current.unloadAsync();
-      }
-    };
-  }, []);
+    if (!audioStatus.didJustFinish) return;
 
-  // Reload when navigated with a new word from history
+    audioPlayer.pause();
+    audioPlayer.seekTo(0).catch(() => {});
+  }, [audioPlayer, audioStatus.didJustFinish]);
+
   useEffect(() => {
     const unsubscribe = navigation.addListener('focus', () => {
       const params = navigation.getState()?.routes?.find(r => r.name === 'WordDetail')?.params;
@@ -57,44 +129,55 @@ export default function WordDetailScreen({ route, navigation }) {
 
   const entry = Array.isArray(wordData) ? wordData[0] : null;
 
-  const getAudioUrl = () => {
-    if (!entry) return null;
-    for (const p of entry.phonetics || []) {
-      if (p.audio) return p.audio;
-    }
-    return null;
-  };
-
   const handlePlayAudio = async (url) => {
     if (!url) return;
     try {
-      if (soundRef.current) {
-        await soundRef.current.unloadAsync();
-        soundRef.current = null;
-      }
-      if (playingUrl === url) {
-        setPlayingUrl(null);
+      const isSameAudio = currentAudioUrl === url;
+
+      if (isSameAudio && audioStatus.playing) {
+        audioPlayer.pause();
         return;
       }
+
       setAudioLoading(true);
-      await Audio.setAudioModeAsync({ playsInSilentModeIOS: true });
-      const { sound } = await Audio.Sound.createAsync(
-        { uri: url },
-        { shouldPlay: true }
-      );
-      soundRef.current = sound;
-      setPlayingUrl(url);
-      sound.setOnPlaybackStatusUpdate((status) => {
-        if (status.didJustFinish) {
-          setPlayingUrl(null);
-          sound.unloadAsync();
-        }
-      });
+      await setAudioModeAsync({ playsInSilentMode: true });
+      if (!isSameAudio) {
+        audioPlayer.replace(url);
+      } else if (audioStatus.duration > 0 && audioStatus.currentTime >= audioStatus.duration - 0.2) {
+        await audioPlayer.seekTo(0);
+      }
+      audioPlayer.play();
+      setCurrentAudioUrl(url);
     } catch {
-      Alert.alert('Audio Error', 'Could not play the pronunciation audio.');
-      setPlayingUrl(null);
+      setCurrentAudioUrl(null);
     } finally {
       setAudioLoading(false);
+    }
+  };
+
+  const handleReplayAudio = async (url) => {
+    if (!url) return;
+    try {
+      setAudioLoading(true);
+      await setAudioModeAsync({ playsInSilentMode: true });
+      if (currentAudioUrl !== url) audioPlayer.replace(url);
+      await audioPlayer.seekTo(0);
+      audioPlayer.play();
+      setCurrentAudioUrl(url);
+    } catch {
+      setCurrentAudioUrl(null);
+    } finally {
+      setAudioLoading(false);
+    }
+  };
+
+  const handleWordNav = async (targetWord) => {
+    try {
+      const data = await fetchWordDefinition(targetWord);
+      addToHistory(targetWord);
+      navigation.push('WordDetail', { wordData: data, word: targetWord });
+    } catch {
+      // word not found — silently ignore
     }
   };
 
@@ -107,11 +190,7 @@ export default function WordDetailScreen({ route, navigation }) {
       addToHistory(w);
       setWordData(data);
     } catch (err) {
-      if (err.response?.status === 404) {
-        setError(`"${w}" was not found.`);
-      } else {
-        setError('Failed to load word data. Please try again.');
-      }
+      setError(err.response?.status === 404 ? `"${w}" was not found.` : 'Failed to load. Please try again.');
     } finally {
       setLoading(false);
     }
@@ -119,110 +198,279 @@ export default function WordDetailScreen({ route, navigation }) {
 
   if (loading) {
     return (
-      <SafeAreaView style={styles.centered}>
+      <View style={[styles.centered, { height }]}>
         <ActivityIndicator size="large" color="#1E3A8A" />
         <Text style={styles.loadingText}>Loading...</Text>
-      </SafeAreaView>
+      </View>
     );
   }
 
   if (error) {
     return (
-      <SafeAreaView style={styles.centered}>
-        <Text style={styles.errorEmoji}>🔍</Text>
-        <Text style={styles.errorTitle}>Word Not Found</Text>
-        <Text style={styles.errorMsg}>{error}</Text>
-        <TouchableOpacity style={styles.retryBtn} onPress={retrySearch}>
-          <Text style={styles.retryText}>Retry</Text>
+      <View style={[styles.centered, { height }]}>
+        <View style={styles.stateIconWrap}>
+          <Ionicons name="search-outline" size={36} color="#1E3A8A" />
+        </View>
+        <Text style={styles.stateTitle}>Word Not Found</Text>
+        <Text style={styles.stateMsg}>{error}</Text>
+        <TouchableOpacity style={styles.primaryBtn} onPress={retrySearch}>
+          <Text style={styles.primaryBtnText}>Try Again</Text>
         </TouchableOpacity>
-        <TouchableOpacity style={styles.backBtn} onPress={() => navigation.goBack()}>
-          <Text style={styles.backText}>Back to Search</Text>
+        <TouchableOpacity style={styles.ghostBtn} onPress={() => navigation.goBack()}>
+          <Ionicons name="arrow-back-outline" size={16} color="#1E3A8A" />
+          <Text style={styles.ghostBtnText}>Back to Search</Text>
         </TouchableOpacity>
-      </SafeAreaView>
+      </View>
     );
   }
 
   if (!entry) {
     return (
-      <SafeAreaView style={styles.centered}>
-        <Text style={styles.errorEmoji}>📭</Text>
-        <Text style={styles.errorTitle}>No Data Available</Text>
-        <TouchableOpacity style={styles.backBtn} onPress={() => navigation.goBack()}>
-          <Text style={styles.backText}>Back to Search</Text>
+      <View style={[styles.centered, { height }]}>
+        <View style={styles.stateIconWrap}>
+          <Ionicons name="document-outline" size={36} color="#1E3A8A" />
+        </View>
+        <Text style={styles.stateTitle}>No Data Available</Text>
+        <TouchableOpacity style={styles.ghostBtn} onPress={() => navigation.goBack()}>
+          <Ionicons name="arrow-back-outline" size={16} color="#1E3A8A" />
+          <Text style={styles.ghostBtnText}>Back to Search</Text>
         </TouchableOpacity>
-      </SafeAreaView>
+      </View>
     );
   }
 
-  const audioUrl = getAudioUrl();
+  const audioOptions = getAudioOptions(entry);
+  const audioUrl = audioOptions[0]?.url || null;
+  const selectedAudioUrl = currentAudioUrl || audioUrl;
+  const selectedAudio = audioOptions.find((option) => option.url === selectedAudioUrl) || audioOptions[0];
   const phonetic = entry.phonetic || entry.phonetics?.find(p => p.text)?.text || '';
+  const isCurrentAudio = currentAudioUrl === selectedAudioUrl;
+  const isPlaying = isCurrentAudio && audioStatus.playing;
+  const audioDuration = isCurrentAudio ? audioStatus.duration || 0 : 0;
+  const audioCurrentTime = isCurrentAudio ? audioStatus.currentTime || 0 : 0;
+  const audioProgress = audioDuration > 0
+    ? Math.min(100, Math.max(0, (audioCurrentTime / audioDuration) * 100))
+    : 0;
+  const selectedAudioIndex = Math.max(
+    0,
+    audioOptions.findIndex((option) => option.url === selectedAudioUrl)
+  );
+  const hasMultipleAudio = audioOptions.length > 1;
+
+  const handleStopAudio = async () => {
+    if (!selectedAudioUrl) return;
+    try {
+      audioPlayer.pause();
+      await audioPlayer.seekTo(0);
+      setCurrentAudioUrl(selectedAudioUrl);
+    } catch {
+      setCurrentAudioUrl(selectedAudioUrl);
+    }
+  };
+
+  const handleSkipAudio = async (direction) => {
+    if (!hasMultipleAudio) return;
+
+    const nextIndex = (selectedAudioIndex + direction + audioOptions.length) % audioOptions.length;
+    await handleReplayAudio(audioOptions[nextIndex].url);
+  };
 
   return (
-    <SafeAreaView style={styles.safe}>
-      <ScrollView contentContainerStyle={styles.scroll} showsVerticalScrollIndicator={false}>
-        {/* Header */}
+    <View style={[styles.safe, { height }]}>
+      {/* Navbar + breadcrumb */}
+      <View style={styles.navbar}>
+        <TouchableOpacity style={styles.navBtn} onPress={() => navigation.goBack()}>
+          <Ionicons name="arrow-back" size={22} color="#0F172A" />
+        </TouchableOpacity>
+
+        <View style={styles.breadcrumb}>
+          <TouchableOpacity onPress={() => navigation.goBack()}>
+            <Text style={styles.breadcrumbParent}>Home</Text>
+          </TouchableOpacity>
+          <Ionicons name="chevron-forward" size={14} color="#CBD5E1" />
+          <Text style={styles.breadcrumbCurrent} numberOfLines={1}>
+            {entry.word}
+          </Text>
+        </View>
+
+        <TouchableOpacity style={styles.navBtn} onPress={() => navigation.openDrawer()}>
+          <Ionicons name="menu" size={22} color="#0F172A" />
+        </TouchableOpacity>
+      </View>
+
+      <ScrollView
+        ref={scrollRef}
+        style={{ flex: 1 }}
+        contentContainerStyle={styles.scroll}
+        showsVerticalScrollIndicator={false}
+      >
+
+        {/* Word header */}
         <View style={styles.header}>
-          <View style={styles.wordRow}>
-            <Text style={styles.wordTitle}>{entry.word}</Text>
-            {audioUrl ? (
+          <View style={styles.headerTop}>
+            <Text style={styles.wordTitle} numberOfLines={2} adjustsFontSizeToFit>
+              {entry.word}
+            </Text>
+            {selectedAudioUrl ? (
               <TouchableOpacity
-                style={[styles.audioBtn, playingUrl === audioUrl && styles.audioBtnActive]}
-                onPress={() => handlePlayAudio(audioUrl)}
+                style={[styles.audioBtn, isPlaying && styles.audioBtnActive]}
+                onPress={() => handlePlayAudio(selectedAudioUrl)}
                 disabled={audioLoading}
               >
                 {audioLoading ? (
                   <ActivityIndicator size="small" color="#fff" />
                 ) : (
-                  <Text style={styles.audioIcon}>
-                    {playingUrl === audioUrl ? '⏹' : '🔊'}
-                  </Text>
+                  <Ionicons
+                    name={isPlaying ? 'pause' : 'play'}
+                    size={20}
+                    color="#fff"
+                  />
                 )}
               </TouchableOpacity>
             ) : null}
           </View>
+
           {phonetic ? <Text style={styles.phonetic}>{phonetic}</Text> : null}
+
+          {selectedAudioUrl ? (
+            <View style={styles.audioPanel}>
+              <View style={styles.audioPanelTop}>
+                <WaveformBars active={isPlaying} />
+                <Text style={styles.audioStatus}>
+                  {isPlaying
+                    ? `Playing ${selectedAudio?.label || 'pronunciation'}`
+                    : `${selectedAudio?.label || 'Pronunciation'} ready`}
+                </Text>
+              </View>
+
+              <View style={styles.progressTrack}>
+                <View style={[styles.progressFill, { width: `${audioProgress}%` }]} />
+              </View>
+
+              <View style={styles.audioControls}>
+                <Text style={styles.timeText}>{formatAudioTime(audioCurrentTime)}</Text>
+                <View style={styles.controlGroup}>
+                  <TouchableOpacity
+                    style={[styles.controlBtn, !hasMultipleAudio && styles.controlBtnDisabled]}
+                    onPress={() => handleSkipAudio(-1)}
+                    disabled={audioLoading || !hasMultipleAudio}
+                  >
+                    <Ionicons name="play-skip-back" size={15} color="#E0F2FE" />
+                  </TouchableOpacity>
+                  <TouchableOpacity
+                    style={styles.controlBtn}
+                    onPress={() => handleReplayAudio(selectedAudioUrl)}
+                    disabled={audioLoading}
+                  >
+                    <Ionicons name="refresh" size={16} color="#E0F2FE" />
+                  </TouchableOpacity>
+                  <TouchableOpacity
+                    style={[styles.mainControlBtn, isPlaying && styles.mainControlBtnActive]}
+                    onPress={() => handlePlayAudio(selectedAudioUrl)}
+                    disabled={audioLoading}
+                  >
+                    {audioLoading ? (
+                      <ActivityIndicator size="small" color="#172554" />
+                    ) : (
+                      <Ionicons name={isPlaying ? 'pause' : 'play'} size={18} color="#172554" />
+                    )}
+                  </TouchableOpacity>
+                  <TouchableOpacity
+                    style={styles.controlBtn}
+                    onPress={handleStopAudio}
+                    disabled={audioLoading}
+                  >
+                    <Ionicons name="stop" size={15} color="#E0F2FE" />
+                  </TouchableOpacity>
+                  <TouchableOpacity
+                    style={[styles.controlBtn, !hasMultipleAudio && styles.controlBtnDisabled]}
+                    onPress={() => handleSkipAudio(1)}
+                    disabled={audioLoading || !hasMultipleAudio}
+                  >
+                    <Ionicons name="play-skip-forward" size={15} color="#E0F2FE" />
+                  </TouchableOpacity>
+                </View>
+                <Text style={styles.timeText}>{formatAudioTime(audioDuration)}</Text>
+              </View>
+            </View>
+          ) : null}
         </View>
 
-        {/* All phonetics with audio */}
-        {entry.phonetics?.filter(p => p.audio).length > 1 && (
+        {/* Extra pronunciations */}
+        {audioOptions.length > 1 && (
           <View style={styles.section}>
-            <Text style={styles.sectionLabel}>Pronunciations</Text>
-            {entry.phonetics.filter(p => p.audio).map((p, i) => (
+            <Text style={styles.sectionLabel}>Audio accents</Text>
+            {audioOptions.map((option) => {
+              const isSelected = selectedAudioUrl === option.url;
+              const isOptionPlaying = isSelected && audioStatus.playing;
+
+              return (
               <TouchableOpacity
-                key={i}
-                style={styles.altAudioRow}
-                onPress={() => handlePlayAudio(p.audio)}
+                key={option.label}
+                style={[styles.altAudioRow, isSelected && styles.altAudioRowActive]}
+                onPress={() => handlePlayAudio(option.url)}
               >
-                <Text style={styles.altAudioText}>
-                  {playingUrl === p.audio ? '⏹ ' : '🔊 '}
-                  {p.text || `Pronunciation ${i + 1}`}
-                </Text>
+                <Ionicons
+                  name={isOptionPlaying ? 'pause-circle' : 'play-circle'}
+                  size={22}
+                  color={isSelected ? '#2563EB' : '#94A3B8'}
+                />
+                <View style={styles.altAudioCopy}>
+                  <Text style={styles.altAudioText}>{option.label}</Text>
+                  {option.phonetic ? (
+                    <Text style={styles.altAudioPhonetic}>{option.phonetic}</Text>
+                  ) : null}
+                </View>
+                {isSelected ? (
+                  <Text style={styles.altAudioStatus}>
+                    {isOptionPlaying ? 'Playing' : 'Ready'}
+                  </Text>
+                ) : null}
               </TouchableOpacity>
-            ))}
+              );
+            })}
           </View>
         )}
 
         {/* Meanings */}
         {entry.meanings?.map((meaning, mi) => {
-          const bg = PART_COLORS[meaning.partOfSpeech] || '#F3F4F6';
+          const pos = POS_CONFIG[meaning.partOfSpeech] || DEFAULT_POS;
           return (
             <View key={mi} style={styles.meaningCard}>
-              <View style={[styles.posTag, { backgroundColor: bg }]}>
-                <Text style={styles.posText}>{meaning.partOfSpeech}</Text>
+              {/* POS tag */}
+              <View style={styles.posRow}>
+                <View style={[styles.posTag, { backgroundColor: pos.bg }]}>
+                  <Text style={[styles.posText, { color: pos.color }]}>
+                    {meaning.partOfSpeech}
+                  </Text>
+                </View>
+                <View style={styles.posDivider} />
               </View>
 
+              {/* Definitions */}
               {meaning.definitions?.map((def, di) => (
                 <View key={di} style={styles.defItem}>
-                  <Text style={styles.defNumber}>{di + 1}.</Text>
+                  <Text style={[styles.defNum, { color: pos.color }]}>{di + 1}.</Text>
                   <View style={styles.defContent}>
                     <Text style={styles.defText}>{def.definition}</Text>
                     {def.example ? (
-                      <Text style={styles.exampleText}>"{def.example}"</Text>
+                      <View style={styles.exampleWrap}>
+                        <Ionicons name="chatbox-ellipses-outline" size={12} color="#94A3B8" style={{ marginTop: 2 }} />
+                        <Text style={styles.exampleText}>{def.example}</Text>
+                      </View>
                     ) : null}
                     {def.synonyms?.length > 0 && (
-                      <Text style={styles.synonymText}>
-                        Synonyms: {def.synonyms.slice(0, 5).join(', ')}
-                      </Text>
+                      <View style={styles.synRow}>
+                        {def.synonyms.slice(0, 5).map((s, si) => (
+                          <TouchableOpacity
+                            key={si}
+                            style={styles.synChip}
+                            onPress={() => handleWordNav(s)}
+                          >
+                            <Text style={styles.synChipText}>{s}</Text>
+                          </TouchableOpacity>
+                        ))}
+                      </View>
                     )}
                   </View>
                 </View>
@@ -231,147 +479,400 @@ export default function WordDetailScreen({ route, navigation }) {
           );
         })}
 
+        {/* Bottom CTA */}
         <TouchableOpacity style={styles.newSearchBtn} onPress={() => navigation.goBack()}>
+          <Ionicons name="search-outline" size={16} color="#1E3A8A" />
           <Text style={styles.newSearchText}>Search another word</Text>
         </TouchableOpacity>
+
       </ScrollView>
-    </SafeAreaView>
+      {Platform.OS === 'web' ? (
+        <View style={styles.floatingScrollControls}>
+          <TouchableOpacity
+            style={styles.floatingScrollBtn}
+            onPress={() => scrollRef.current?.scrollTo({ y: 0, animated: true })}
+          >
+            <Ionicons name="chevron-up" size={18} color="#1E3A8A" />
+          </TouchableOpacity>
+          <TouchableOpacity
+            style={styles.floatingScrollBtn}
+            onPress={() => scrollRef.current?.scrollToEnd({ animated: true })}
+          >
+            <Ionicons name="chevron-down" size={18} color="#1E3A8A" />
+          </TouchableOpacity>
+        </View>
+      ) : null}
+    </View>
   );
 }
 
 const styles = StyleSheet.create({
-  safe: { flex: 1, backgroundColor: '#F0F4FF' },
-  scroll: { padding: 20, paddingBottom: 40 },
+  safe: { backgroundColor: '#F6F8FD' },
   centered: {
     flex: 1,
     justifyContent: 'center',
     alignItems: 'center',
-    padding: 24,
-    backgroundColor: '#F0F4FF',
+    padding: 32,
+    backgroundColor: '#F6F8FD',
   },
-  loadingText: { marginTop: 12, color: '#6B7280', fontSize: 15 },
-  errorEmoji: { fontSize: 48, marginBottom: 12 },
-  errorTitle: { fontSize: 22, fontWeight: '700', color: '#1E3A8A', marginBottom: 8 },
-  errorMsg: { color: '#6B7280', textAlign: 'center', marginBottom: 20 },
-  retryBtn: {
+  loadingText: { marginTop: 14, color: '#64748B', fontSize: 15 },
+  stateIconWrap: {
+    width: 72,
+    height: 72,
+    borderRadius: 24,
+    backgroundColor: '#EEF2FF',
+    justifyContent: 'center',
+    alignItems: 'center',
+    marginBottom: 20,
+  },
+  stateTitle: { fontSize: 20, fontWeight: '800', color: '#0F172A', marginBottom: 8 },
+  stateMsg: { color: '#64748B', textAlign: 'center', marginBottom: 28, fontSize: 14, lineHeight: 21 },
+  primaryBtn: {
     backgroundColor: '#1E3A8A',
-    paddingVertical: 10,
-    paddingHorizontal: 28,
-    borderRadius: 10,
-    marginBottom: 10,
+    paddingVertical: 13,
+    paddingHorizontal: 36,
+    borderRadius: 14,
+    marginBottom: 12,
   },
-  retryText: { color: '#fff', fontWeight: '700' },
-  backBtn: { paddingVertical: 10 },
-  backText: { color: '#1E3A8A', fontWeight: '600' },
+  primaryBtnText: { color: '#fff', fontWeight: '700', fontSize: 15 },
+  ghostBtn: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+    paddingVertical: 10,
+  },
+  ghostBtnText: { color: '#1E3A8A', fontWeight: '600', fontSize: 14 },
+
+  /* Navbar */
+  navbar: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    paddingHorizontal: 16,
+    paddingVertical: 12,
+    backgroundColor: '#F6F8FD',
+    borderBottomWidth: 1,
+    borderBottomColor: '#EEF2FF',
+  },
+  navBtn: {
+    width: 40,
+    height: 40,
+    borderRadius: 12,
+    justifyContent: 'center',
+    alignItems: 'center',
+  },
+  breadcrumb: {
+    flex: 1,
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 4,
+    paddingHorizontal: 8,
+  },
+  breadcrumbParent: {
+    fontSize: 14,
+    color: '#64748B',
+    fontWeight: '500',
+  },
+  breadcrumbCurrent: {
+    fontSize: 14,
+    fontWeight: '700',
+    color: '#0F172A',
+    textTransform: 'capitalize',
+    flex: 1,
+  },
+
+  scroll: { padding: 16, paddingBottom: 48 },
+
+  /* Word header */
   header: {
     backgroundColor: '#1E3A8A',
-    borderRadius: 16,
-    padding: 20,
+    borderRadius: 24,
+    padding: 24,
     marginBottom: 16,
+    shadowColor: '#1E3A8A',
+    shadowOffset: { width: 0, height: 8 },
+    shadowOpacity: 0.3,
+    shadowRadius: 20,
+    elevation: 10,
   },
-  wordRow: {
+  headerTop: {
+    flexDirection: 'row',
+    alignItems: 'flex-start',
+    justifyContent: 'space-between',
+    gap: 12,
+    marginBottom: 6,
+  },
+  wordTitle: {
+    fontSize: 38,
+    fontWeight: '800',
+    color: '#fff',
+    flex: 1,
+    letterSpacing: -0.8,
+    lineHeight: 44,
+  },
+  audioBtn: {
+    width: 48,
+    height: 48,
+    borderRadius: 24,
+    backgroundColor: 'rgba(255,255,255,0.18)',
+    justifyContent: 'center',
+    alignItems: 'center',
+    marginTop: 4,
+    borderWidth: 1,
+    borderColor: 'rgba(255,255,255,0.25)',
+  },
+  audioBtnActive: {
+    backgroundColor: '#2563EB',
+    borderColor: '#2563EB',
+  },
+  phonetic: {
+    fontSize: 17,
+    color: '#93C5FD',
+    fontStyle: 'italic',
+    marginBottom: 12,
+  },
+  audioPanel: {
+    backgroundColor: 'rgba(255,255,255,0.1)',
+    borderRadius: 18,
+    padding: 14,
+    borderTopWidth: 1,
+    borderTopColor: 'rgba(255,255,255,0.14)',
+  },
+  audioPanelTop: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 10,
+    marginBottom: 12,
+  },
+  audioStatus: {
+    fontSize: 12,
+    color: '#DBEAFE',
+    fontWeight: '700',
+    flex: 1,
+  },
+  progressTrack: {
+    height: 6,
+    borderRadius: 999,
+    backgroundColor: 'rgba(255,255,255,0.18)',
+    overflow: 'hidden',
+    marginBottom: 12,
+  },
+  progressFill: {
+    height: '100%',
+    borderRadius: 999,
+    backgroundColor: '#FACC15',
+  },
+  audioControls: {
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'space-between',
   },
-  wordTitle: {
-    fontSize: 32,
-    fontWeight: '800',
-    color: '#fff',
-    flex: 1,
+  controlGroup: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 10,
   },
-  audioBtn: {
-    width: 44,
-    height: 44,
-    borderRadius: 22,
-    backgroundColor: 'rgba(255,255,255,0.2)',
+  controlBtn: {
+    width: 36,
+    height: 36,
+    borderRadius: 18,
+    backgroundColor: 'rgba(255,255,255,0.12)',
+    justifyContent: 'center',
+    alignItems: 'center',
+    borderWidth: 1,
+    borderColor: 'rgba(255,255,255,0.16)',
+  },
+  controlBtnDisabled: {
+    opacity: 0.35,
+  },
+  mainControlBtn: {
+    width: 42,
+    height: 42,
+    borderRadius: 21,
+    backgroundColor: '#FFFFFF',
     justifyContent: 'center',
     alignItems: 'center',
   },
-  audioBtnActive: {
-    backgroundColor: 'rgba(255,255,255,0.4)',
+  mainControlBtnActive: {
+    backgroundColor: '#FACC15',
   },
-  audioIcon: { fontSize: 20 },
-  phonetic: {
-    marginTop: 6,
-    color: '#BFDBFE',
-    fontSize: 16,
+  timeText: {
+    minWidth: 38,
+    color: 'rgba(255,255,255,0.72)',
+    fontSize: 12,
+    fontWeight: '700',
   },
+
+  /* Extra pronunciations */
   section: { marginBottom: 16 },
   sectionLabel: {
-    fontSize: 13,
+    fontSize: 11,
     fontWeight: '700',
-    color: '#6B7280',
+    color: '#94A3B8',
     textTransform: 'uppercase',
-    letterSpacing: 1,
+    letterSpacing: 1.2,
     marginBottom: 8,
   },
   altAudioRow: {
-    paddingVertical: 6,
-    paddingHorizontal: 12,
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 10,
+    paddingVertical: 11,
+    paddingHorizontal: 14,
     backgroundColor: '#fff',
-    borderRadius: 8,
+    borderRadius: 12,
     marginBottom: 6,
+    borderWidth: 1,
+    borderColor: '#E2E8F0',
   },
-  altAudioText: { color: '#1E3A8A', fontSize: 14 },
+  altAudioRowActive: {
+    borderColor: '#BFDBFE',
+    backgroundColor: '#EFF6FF',
+  },
+  altAudioCopy: {
+    flex: 1,
+    gap: 2,
+  },
+  altAudioText: { color: '#1E3A8A', fontSize: 14, fontWeight: '800' },
+  altAudioPhonetic: {
+    color: '#64748B',
+    fontSize: 12,
+    fontWeight: '500',
+  },
+  altAudioStatus: {
+    fontSize: 11,
+    color: '#2563EB',
+    fontWeight: '800',
+    textTransform: 'uppercase',
+    letterSpacing: 0.6,
+  },
+
+  /* Meaning card */
   meaningCard: {
     backgroundColor: '#fff',
-    borderRadius: 14,
-    padding: 16,
-    marginBottom: 14,
-    shadowColor: '#000',
-    shadowOffset: { width: 0, height: 1 },
-    shadowOpacity: 0.06,
-    shadowRadius: 4,
+    borderRadius: 20,
+    padding: 18,
+    marginBottom: 12,
+    shadowColor: '#0F172A',
+    shadowOffset: { width: 0, height: 2 },
+    shadowOpacity: 0.04,
+    shadowRadius: 12,
     elevation: 2,
   },
+  posRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 10,
+    marginBottom: 14,
+  },
   posTag: {
-    alignSelf: 'flex-start',
     borderRadius: 20,
     paddingVertical: 4,
-    paddingHorizontal: 12,
-    marginBottom: 12,
+    paddingHorizontal: 14,
   },
   posText: {
     fontWeight: '700',
-    fontSize: 13,
-    color: '#374151',
+    fontSize: 12,
     textTransform: 'capitalize',
+    letterSpacing: 0.3,
   },
+  posDivider: {
+    flex: 1,
+    height: 1,
+    backgroundColor: '#F1F5F9',
+  },
+
+  /* Definition */
   defItem: {
     flexDirection: 'row',
-    marginBottom: 12,
-    gap: 8,
+    gap: 10,
+    paddingVertical: 10,
+    borderTopWidth: 1,
+    borderTopColor: '#F8FAFC',
   },
-  defNumber: {
-    color: '#9CA3AF',
+  defNum: {
     fontSize: 13,
-    fontWeight: '700',
-    minWidth: 18,
+    fontWeight: '800',
+    width: 20,
     marginTop: 2,
   },
-  defContent: { flex: 1 },
-  defText: { fontSize: 15, color: '#111827', lineHeight: 22 },
+  defContent: { flex: 1, gap: 6 },
+  defText: { fontSize: 15, color: '#0F172A', lineHeight: 23 },
+  exampleWrap: {
+    flexDirection: 'row',
+    gap: 6,
+    backgroundColor: '#F8FAFC',
+    borderRadius: 10,
+    padding: 10,
+    alignItems: 'flex-start',
+  },
   exampleText: {
-    marginTop: 6,
+    flex: 1,
     fontSize: 13,
-    color: '#6B7280',
+    color: '#64748B',
     fontStyle: 'italic',
     lineHeight: 20,
   },
-  synonymText: {
-    marginTop: 4,
-    fontSize: 12,
-    color: '#3B82F6',
+  synRow: {
+    flexDirection: 'row',
+    flexWrap: 'wrap',
+    gap: 6,
+    marginTop: 2,
   },
+  synChip: {
+    paddingVertical: 3,
+    paddingHorizontal: 10,
+    backgroundColor: '#EFF6FF',
+    borderRadius: 12,
+    borderWidth: 1,
+    borderColor: '#BFDBFE',
+  },
+  synChipText: {
+    fontSize: 12,
+    color: '#2563EB',
+    fontWeight: '600',
+  },
+
+  /* Bottom CTA */
   newSearchBtn: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 8,
     marginTop: 8,
     alignSelf: 'center',
-    paddingVertical: 10,
-    paddingHorizontal: 24,
+    backgroundColor: '#fff',
+    paddingVertical: 13,
+    paddingHorizontal: 28,
     borderRadius: 20,
     borderWidth: 1.5,
-    borderColor: '#C7D2FE',
+    borderColor: '#DBEAFE',
+    shadowColor: '#1E3A8A',
+    shadowOffset: { width: 0, height: 2 },
+    shadowOpacity: 0.06,
+    shadowRadius: 8,
+    elevation: 2,
   },
-  newSearchText: { color: '#1E3A8A', fontWeight: '600' },
+  newSearchText: { color: '#1E3A8A', fontWeight: '700', fontSize: 14 },
+  floatingScrollControls: {
+    position: 'absolute',
+    right: 14,
+    bottom: 20,
+    gap: 8,
+  },
+  floatingScrollBtn: {
+    width: 38,
+    height: 38,
+    borderRadius: 19,
+    backgroundColor: '#FFFFFF',
+    justifyContent: 'center',
+    alignItems: 'center',
+    borderWidth: 1,
+    borderColor: '#DBEAFE',
+    shadowColor: '#1E3A8A',
+    shadowOffset: { width: 0, height: 4 },
+    shadowOpacity: 0.14,
+    shadowRadius: 10,
+    elevation: 4,
+  },
 });
